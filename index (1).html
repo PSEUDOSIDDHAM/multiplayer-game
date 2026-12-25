@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Lock On</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#17251f;color:#eef3e6;font:16px system-ui,sans-serif}
+main{padding:24px 18px calc(24px + env(safe-area-inset-bottom));max-width:420px;margin:auto}
+h1{font-size:40px;margin:0 0 12px}
+input,select,button{width:100%;font:inherit;padding:13px;margin:6px 0;border-radius:8px;border:1px solid #6b8577;background:#22362d;color:inherit}
+button{background:#ffb627;color:#17251f;border:0;font-weight:700}
+button:disabled{opacity:.4}
+input[type=checkbox]{width:auto;margin-right:8px}
+.hide{display:none!important}
+#cam{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;background:#000;z-index:-1}
+body.live{background:transparent}
+#scope{position:fixed;inset:0;width:100%;height:100%;pointer-events:none}
+#top,#bottom{position:fixed;left:0;right:0;padding:12px;text-align:center;text-shadow:0 1px 3px #000}
+#top{top:env(safe-area-inset-top)}
+#bottom{bottom:env(safe-area-inset-bottom);display:flex;gap:10px}
+</style></head><body>
+<video id="cam" class="hide" autoplay playsinline muted></video>
+<main id="home">
+<h1>Lock On</h1>
+<input id="name" placeholder="Your name" maxlength="14">
+<select id="gun"><option value="0">Pistol (1.5x zoom, fast reload)</option><option value="1">Rifle (2x zoom)</option><option value="2">Sniper (4x zoom, slow reload)</option></select>
+<label><input type="checkbox" id="ok">I agree to share my face and clothing scan with this room. It is cleared when we close the page.</label>
+<button id="create">Create room</button>
+<input id="code" placeholder="Friend's room code" inputmode="numeric">
+<button id="join">Join room</button>
+<p id="msg" role="status"></p>
+</main>
+<main id="scan" class="hide" style="position:fixed;left:0;right:0;bottom:0;background:#17251fdd">
+<p id="scanMsg">Hold the phone at arm's length. Your face and shirt must both be visible.</p>
+<button id="snap">Scan me</button>
+</main>
+<main id="lobby" class="hide">
+<h1 id="room"></h1><p>Share this code with your friends.</p>
+<p id="list"></p>
+<button id="start" class="hide">Start match</button>
+</main>
+<div id="game" class="hide">
+<svg id="scope" viewBox="-100 -100 200 200" preserveAspectRatio="xMidYMid meet">
+<path fill="#000c" fill-rule="evenodd" d="M-999-999H999V999H-999ZM-85 0a85 85 0 1 0 170 0a85 85 0 1 0-170 0Z"/>
+<circle r="85" fill="none" stroke="#000" stroke-width="4"/>
+<path stroke="#000" stroke-width="3" d="M-85 0H-35M35 0H85M0-85V-35M0 35V85"/>
+<path stroke="#000" stroke-width=".8" d="M-35 0H-8M8 0H35M0-35V-8M0 8V35M-25-3V3M-16-3V3M16-3V3M25-3V3M-3 16H3M-3 25H3"/>
+<path stroke="#f33" stroke-width=".8" d="M-6 0H6M0-6V6"/>
+</svg>
+<div id="top"></div>
+<div id="bottom"><button id="mode">Aim: face</button><button id="fire">Fire</button></div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.13/dist/face-api.js"></script>
+<script>
+const $=id=>document.getElementById(id), video=$('cam');
+const GUNS=[{zoom:1.5,reload:1000},{zoom:2,reload:1500},{zoom:4,reload:3000}];
+let peer,conn,guests=[],players={},me,code,isHost,mode='face',started=false,ready;
+
+function show(id){['home','scan','lobby','game'].forEach(s=>$(s).classList.toggle('hide',s!==id));
+  const live=id==='scan'||id==='game';video.classList.toggle('hide',!live);document.body.classList.toggle('live',live)}
+
+async function camera(facing){
+  video.srcObject?.getTracks().forEach(t=>t.stop());
+  video.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:1280}}});
+  await video.play();
+}
+function loadModels(){
+  const url='https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.13/model/';
+  return ready||(ready=Promise.all([faceapi.nets.tinyFaceDetector,faceapi.nets.faceLandmark68Net,faceapi.nets.faceRecognitionNet].map(n=>n.loadFromUri(url))));
+}
+const faces=img=>faceapi.detectAllFaces(img,new faceapi.TinyFaceDetectorOptions({inputSize:416})).withFaceLandmarks().withFaceDescriptors();
+
+// Square from the middle of the camera picture, matching what the zoomed scope shows
+function grab(zoom){
+  const c=document.createElement('canvas');c.width=c.height=640;
+  const s=Math.min(video.videoWidth,video.videoHeight)/zoom;
+  c.getContext('2d').drawImage(video,(video.videoWidth-s)/2,(video.videoHeight-s)/2,s,s,0,0,640,640);
+  return c;
+}
+// Clothing "fingerprint": share of pixels in 12 colours plus black, grey and white
+function colours(canvas,x,y,w,h){
+  const d=canvas.getContext('2d').getImageData(x,y,w,h).data,bins=Array(15).fill(0);
+  for(let i=0;i<d.length;i+=4){
+    const r=d[i],g=d[i+1],b=d[i+2],max=Math.max(r,g,b),min=Math.min(r,g,b),diff=max-min;
+    if(max<55)bins[12]++;
+    else if(diff/max<.22)bins[max>170?14:13]++;
+    else{let hue=max===r?(g-b)/diff:max===g?2+(b-r)/diff:4+(r-g)/diff;bins[Math.floor(((hue+6)%6)*2)%12]++}
+  }
+  return bins.map(n=>n/(w*h));
+}
+const similarity=(a,b)=>a.reduce((s,v,i)=>s+Math.min(v,b[i]),0);
+
+async function enter(host){
+  const name=$('name').value.trim();code=host?String(Math.floor(1000+Math.random()*9000)):$('code').value.trim();
+  if(!name||!$('ok').checked||!code){$('msg').textContent='Enter your name, tick the box, and add a code if joining.';return}
+  isHost=host;me={name};
+  try{await camera('user')}catch(e){$('msg').textContent='Allow camera access, and open this page through an https link.';return}
+  show('scan');$('snap').disabled=true;$('scanMsg').textContent='Loading face recognition…';
+  try{await loadModels();$('snap').disabled=false;$('scanMsg').textContent="Hold the phone at arm's length. Face and shirt must be visible."}
+  catch(e){$('scanMsg').textContent='Could not load. Check your internet and reload.'}
+}
+$('create').onclick=()=>enter(true);
+$('join').onclick=()=>enter(false);
+
+$('snap').onclick=async()=>{
+  $('snap').disabled=true;$('scanMsg').textContent='Scanning…';
+  const pic=grab(1),found=await faces(pic);
+  if(found.length!==1){$('scanMsg').textContent='I need exactly one clear face. Try again.';$('snap').disabled=false;return}
+  const box=found[0].detection.box;
+  const y=Math.min(560,Math.round(box.bottom+box.height*.5));
+  me.face=Array.from(found[0].descriptor);me.colour=colours(pic,220,y,200,640-y);
+  connect();
+};
+
+function connect(){
+  $('scanMsg').textContent='Connecting…';
+  peer=isHost?new Peer('lockon-game-'+code):new Peer();
+  peer.on('error',()=>{show('home');$('msg').textContent='Could not connect. Check the code and try again.';peer.destroy()});
+  peer.on('open',id=>{
+    me.id=id;
+    if(isHost){players[id]={...me,alive:true};update();
+      peer.on('connection',c=>{guests.push(c);
+        c.on('data',m=>{
+          if(m.t==='join'&&!started){players[c.peer]={...m.p,id:c.peer,alive:true};update()}
+          if(m.t==='hit')hit(c.peer,m.id);
+        });
+        c.on('close',()=>{delete players[c.peer];update()});
+      });
+    }else{
+      conn=peer.connect('lockon-game-'+code);
+      conn.on('open',()=>conn.send({t:'join',p:me}));
+      conn.on('data',m=>{players=m.players;started=m.started;render()});
+      conn.on('close',()=>{$('top').textContent='Host left the game.';$('msg').textContent='Host left. Reload to play again.';show('home')});
+    }
+  });
+}
+function update(){guests.forEach(c=>c.open&&c.send({players,started}));render()}
+function hit(by,id){if(started&&players[by]?.alive&&players[id]?.alive){players[id].alive=false;update()}}
+
+let playing=false;
+async function render(){
+  const all=Object.values(players),alive=all.filter(p=>p.alive);
+  if(!started){show('lobby');$('room').textContent='Room '+code;
+    $('list').textContent='Players: '+all.map(p=>p.name).join(', ');
+    $('start').classList.toggle('hide',!isHost||all.length<2);return}
+  if(!playing){playing=true;show('game');await camera('environment')}
+  const mine=players[me.id];
+  const over=alive.length<2;
+  $('fire').disabled=!mine?.alive||over;
+  $('top').textContent=over?(alive[0]?.name||'Nobody')+' wins! Reload to play again.':!mine?.alive?'You are out.':alive.length+' players left';
+  video.style.transform='scale('+GUNS[$('gun').value].zoom+')';
+}
+$('start').onclick=()=>{started=true;update()};
+$('mode').onclick=()=>{mode=mode==='face'?'clothes':'face';$('mode').textContent='Aim: '+mode};
+
+async function findTarget(){
+  const pic=grab(GUNS[$('gun').value].zoom);
+  const others=Object.values(players).filter(p=>p.alive&&p.id!==me.id);
+  let best=null,score;
+  if(mode==='face'){
+    // The crosshair must be on the face or just below it
+    const f=(await faces(pic)).find(({detection:{box:b}})=>b.left<320&&b.right>320&&b.top<320&&b.bottom+b.height>320);
+    if(!f)return null;
+    score=.55;
+    for(const p of others){const d=faceapi.euclideanDistance(f.descriptor,p.face);if(d<score){score=d;best=p}}
+  }else{
+    const seen=colours(pic,290,290,60,60);score=.45;
+    for(const p of others){const s=similarity(seen,p.colour);if(s>score){score=s;best=p}}
+  }
+  return best;
+}
+$('fire').onclick=async()=>{
+  $('fire').disabled=true;navigator.vibrate?.(60);
+  const target=await findTarget();
+  $('top').textContent=target?'You hit '+target.name+'!':'Missed';
+  if(target){isHost?hit(me.id,target.id):conn.send({t:'hit',id:target.id})}
+  setTimeout(()=>$('fire').disabled=!players[me.id]?.alive||Object.values(players).filter(p=>p.alive).length<2,GUNS[$('gun').value].reload);
+};
+</script></body></html>
